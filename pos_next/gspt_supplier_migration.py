@@ -138,3 +138,54 @@ def _gl_signature(invoice, replacement=None):
               for field in fields)
         for row in rows
     )
+
+
+
+def make_creditors_parent(apply=False):
+    """Nest GSPT supplier ledgers under Creditors after migrating shared postings."""
+    creditors = frappe.get_doc("Account", SOURCE)
+    if creditors.company != COMPANY or creditors.parent_account != PARENT:
+        frappe.throw("Unexpected Creditors account or parent.")
+
+    legacy_name = "Creditors Legacy - GSPT"
+    shared_ledger = legacy_name if creditors.is_group else SOURCE
+    active = frappe.db.count("GL Entry", {"account": shared_ledger, "is_cancelled": 0})
+    active_payment = frappe.db.count("Payment Ledger Entry", {"account": shared_ledger, "delinked": 0})
+    links = frappe.get_all(
+        "Party Account", filters={"parenttype": "Supplier", "company": COMPANY}, pluck="account",
+    )
+    candidates = frappe.get_all(
+        "Account", filters={"name": ["in", sorted(set(filter(None, links)))],
+                            "company": COMPANY, "account_type": "Payable", "is_group": 0,
+                            "parent_account": PARENT}, pluck="name",
+    )
+    ledgers = sorted(set(candidates) - {SOURCE, legacy_name})
+    result = {"ledgers_to_move": len(ledgers), "shared_active_gl": active,
+              "shared_active_payment_ledger": active_payment}
+    if not apply:
+        return result
+    if active or active_payment or shared_ledger in links:
+        frappe.throw("Finish migrating the shared Creditors postings and supplier links before moving ledgers.")
+    try:
+        if not creditors.is_group:
+            # Keep the old ledger and its audit trail, including any cancelled rows.
+            if frappe.db.exists("Account", legacy_name):
+                frappe.throw(f"Review existing account {legacy_name} before renaming Creditors.")
+            from erpnext.accounts.doctype.account.account import update_account_number
+
+            if update_account_number(SOURCE, "Creditors Legacy") != legacy_name:
+                frappe.throw("Could not rename the original Creditors ledger.")
+            frappe.get_doc({
+                "doctype": "Account", "account_name": "Creditors", "company": COMPANY,
+                "parent_account": PARENT, "account_currency": creditors.account_currency, "is_group": 1,
+            }).insert()
+        for name in ledgers:
+            account = frappe.get_doc("Account", name)
+            account.parent_account = SOURCE
+            account.save()
+        if any(frappe.db.get_value("Account", name, "parent_account") != SOURCE for name in ledgers):
+            frappe.throw("Supplier account parent verification failed.")
+    except Exception:
+        frappe.db.rollback()
+        raise
+    return result
